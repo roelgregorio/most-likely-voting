@@ -1,38 +1,66 @@
-import secrets,threading,hashlib
-from flask import Flask,request,jsonify,send_from_directory
-app=Flask(__name__); rooms={}; lock=threading.Lock()
+import secrets, threading, hashlib, time, io, re, qrcode
+from flask import Flask, request, jsonify, send_from_directory, send_file, abort
+app=Flask(__name__)
+rooms={}; lock=threading.Lock()
+avatars=list("😀😎🤠👻🤖👽🐶🐱🦊🐸🐵🦄🐼🐯🐙🦖")
+def pid(t): return hashlib.sha256(t.encode()).hexdigest()[:24]
+def reveal(r):
+ if r['phase']!='open': return
+ counts={t:list(r['votes'].values()).count(t) for t in r['players']}
+ top=max(counts.values(),default=0)
+ for t,n in counts.items():
+  r['players'][t]['score']+=n
+  if n==top and top>0:r['players'][t]['wins']+=1
+ r['phase']='revealed'
+def tick(r):
+ if r['phase']=='open' and ((r['deadline'] and time.time()>=r['deadline']) or (r['settings']['auto'] and len(r['votes'])>=len(r['players']))):reveal(r)
 @app.get('/')
-def home(): return send_from_directory('.', 'index.html')
-@app.post('/api')
-def api():
- d=request.get_json(); a=d.get('action'); code=str(d.get('code','')).upper(); token=d.get('token')
- with lock:
-  if a=='create':
-   code=secrets.token_hex(3).upper(); token=secrets.token_urlsafe(24); rooms[code]=dict(host=token,players={},votes={},scores={},phase='lobby',round=0); return jsonify(code=code,token=token)
-  r=rooms.get(code)
-  if not r:return jsonify(error='Room not found. Ask the host for a new code.'),404
-  host=token==r['host']; p=r['players']; v=r['votes']; s=r['scores']
-  if a=='join':
-   name=str(d.get('name','')).strip()[:30]
-   if not name or any(n.casefold()==name.casefold() for n in p.values()):return jsonify(error='Choose a unique name.'),400
-   if r['phase']=='open':return jsonify(error='Wait until the next round.'),400
-   token=secrets.token_urlsafe(24);p[token]=name;s[token]=0;return jsonify(token=token,code=code)
-  if not host and token not in p:return jsonify(error='Please join again.'),403
-  if a=='open' and host and r['phase']!='open':r['round']+=1;r['votes']={};r['phase']='open'
-  if a=='reveal' and host and r['phase']=='open':
-   for target in v.values():s[target]+=1
-   r['phase']='revealed'
-  def pid(t):return hashlib.sha256(t.encode()).hexdigest()[:24]
-  if a=='cast' and token in p and r['phase']=='open' and token not in r['votes']:
-   target=next((t for t in p if pid(t)==d.get('target')),None)
-   if target:r['votes'][token]=target
-  return jsonify(phase=r['phase'],round=r['round'],count=len(r['votes']),voted=token in r['votes'],players=[dict(id=pid(t),name=n,score=s[t],votes=list(r['votes'].values()).count(t) if r['phase']=='revealed' else None) for t,n in p.items()])
-
+def home():return send_from_directory('.', 'index.html')
 @app.get('/qr/<code>')
 def qr(code):
- import io,qrcode,re
- from flask import send_file,abort
  if not re.fullmatch(r'[A-F0-9]{6}',code):abort(404)
  img=qrcode.make('https://most-likely-voting.onrender.com/?room='+code)
  buf=io.BytesIO();img.save(buf,format='PNG');buf.seek(0)
  return send_file(buf,mimetype='image/png',max_age=86400)
+@app.post('/api')
+def api():
+ d=request.get_json(silent=True) or {}; a=d.get('action');code=str(d.get('code','')).upper();token=d.get('token')
+ with lock:
+  if a=='create':
+   code=secrets.token_hex(3).upper()
+   while code in rooms:code=secrets.token_hex(3).upper()
+   token=secrets.token_urlsafe(24); pin=secrets.token_hex(4).upper()
+   rooms[code]=dict(host=token,pin=pin,players={},votes={},phase='lobby',round=0,deadline=0,settings=dict(seconds=30,auto=True,selfvote=True,anonymous=True))
+   return jsonify(code=code,token=token,role='host')
+  r=rooms.get(code)
+  if not r:return jsonify(error='Room not found. Create or join a new room.'),404
+  tick(r);p=r['players'];host=token==r['host'];screen=token=='screen'
+  if a=='claim':
+   if not secrets.compare_digest(str(d.get('pin','')).upper(),r['pin']):return jsonify(error='Invalid host PIN'),403
+   return jsonify(code=code,token=r['host'],role='host')
+  if a=='join':
+   name=str(d.get('name','')).strip()[:30];avatar=d.get('avatar')
+   if not name or any(x['name'].casefold()==name.casefold() for x in p.values()):return jsonify(error='Choose a unique name.'),400
+   if r['phase']=='open':return jsonify(error='Wait until the next round.'),400
+   token=secrets.token_urlsafe(24);p[token]=dict(name=name,avatar=avatar if avatar in avatars else '😀',score=0,wins=0)
+   return jsonify(code=code,token=token,role='player')
+  if not host and not screen and token not in p:return jsonify(error='Please join again.'),403
+  if a=='settings' and host and r['phase']!='open':
+   for k in ['auto','selfvote','anonymous']:
+    if k in d:r['settings'][k]=bool(d[k])
+   if d.get('seconds') in [0,10,15,30,60]:r['settings']['seconds']=d['seconds']
+  if a=='remove' and host and r['phase']!='open':
+   target=next((t for t in p if pid(t)==d.get('target')),None)
+   if target:del p[target];r['votes']={t:v for t,v in r['votes'].items() if t!=target and v!=target}
+  if a=='open' and host and r['phase'] in ['lobby','revealed'] and len(p)>=2:
+   r['round']+=1;r['votes']={};r['phase']='open';r['deadline']=time.time()+r['settings']['seconds'] if r['settings']['seconds'] else 0
+  if a=='reveal' and host:reveal(r)
+  if a=='end' and host:
+   if r['phase']=='open':reveal(r)
+   r['phase']='ended'
+  if a=='cast' and token in p and r['phase']=='open' and token not in r['votes']:
+   target=next((t for t in p if pid(t)==d.get('target')),None)
+   if target and (target!=token or r['settings']['selfvote']):r['votes'][token]=target
+   tick(r)
+  visible=r['phase'] in ['revealed','ended']
+  return jsonify(phase=r['phase'],round=r['round'],count=len(r['votes']),voted=token in r['votes'],remaining=max(0,r['deadline']-time.time()) if r['deadline'] and r['phase']=='open' else None,settings=r['settings'],pin=r['pin'] if host else None,me=pid(token) if token in p else None,players=[dict(id=pid(t),**x,votes=list(r['votes'].values()).count(t) if visible else None,voters=[p[v]['name'] for v,z in r['votes'].items() if z==t and v in p] if visible and not r['settings']['anonymous'] else []) for t,x in p.items()])
