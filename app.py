@@ -27,3 +27,12 @@ def api():
    target=next((t for t in p if pid(t)==d.get('target')),None)
    if target:r['votes'][token]=target
   return jsonify(phase=r['phase'],round=r['round'],count=len(r['votes']),voted=token in r['votes'],players=[dict(id=pid(t),name=n,score=s[t],votes=list(r['votes'].values()).count(t) if r['phase']=='revealed' else None) for t,n in p.items()])
+
+@app.get('/qr/<code>')
+def qr(code):
+ import io,qrcode,re
+ from flask import send_file,abort
+ if not re.fullmatch(r'[A-F0-9]{6}',code):abort(404)
+ img=qrcode.make('https://most-likely-voting.onrender.com/?room='+code)
+ buf=io.BytesIO();img.save(buf,format='PNG');buf.seek(0)
+ return send_file(buf,mimetype='image/png',max_age=86400)
